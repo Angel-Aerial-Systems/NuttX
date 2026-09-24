@@ -86,4 +86,12 @@ struct i2c_master_s *stm32_i2cbus_initialize(int port);
 
 int stm32_i2cbus_uninitialize(struct i2c_master_s *dev);
 
+/* Release I2C1 pins without changing shared references or clocking the bus.
+ * Intended for board recovery while all clients are externally quiesced.
+ * A subsequent owner must resume before transferring.
+ */
+int stm32_i2cbus_passive_release(struct i2c_master_s *dev);
+int stm32_i2cbus_passive_resume(struct i2c_master_s *dev);
+
+
 #endif /* __ARCH_ARM_SRC_STM32_STM32_I2C_H */

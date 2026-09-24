@@ -262,6 +262,7 @@ struct stm32_i2c_priv_s
   const struct stm32_i2c_config_s *config;
 
   int refs;                    /* Reference count */
+  bool passive_released;       /* Hardware off; shared references preserved */
   sem_t sem_excl;              /* Mutual exclusion semaphore */
 #ifndef CONFIG_I2C_POLLED
   sem_t sem_isr;               /* Interrupt wait semaphore */
@@ -2275,6 +2276,12 @@ static int stm32_i2c_transfer(struct i2c_master_s *dev,
       return ret;
     }
 
+  if (priv->passive_released)
+    {
+      stm32_i2c_sem_post(priv);
+      return -ESHUTDOWN;
+    }
+
 #ifdef CONFIG_STM32_I2C_DMA
   /* Stop DMA just in case */
 
@@ -2511,6 +2518,14 @@ static int stm32_i2c_reset(struct i2c_master_s *dev)
       return ret;
     }
 
+  /* Passive release owns the pins.  Reset must not clock or re-init them. */
+
+  if (priv->passive_released)
+    {
+      stm32_i2c_sem_post(priv);
+      return -ESHUTDOWN;
+    }
+
   ret = -EIO;
 
   /* Save the current frequency */
@@ -2667,6 +2682,7 @@ struct i2c_master_s *stm32_i2cbus_initialize(int port)
 
   if ((volatile int)priv->refs++ == 0)
     {
+      priv->passive_released = false;
       stm32_i2c_sem_init(priv);
       stm32_i2c_init(priv);
 
@@ -2723,9 +2739,13 @@ int stm32_i2cbus_uninitialize(struct i2c_master_s *dev)
 
   leave_critical_section(flags);
 
-  /* Disable power and other HW resource (GPIO's) */
+  /* Passive release already disabled hardware and floated its pins. */
+  if (!priv->passive_released)
+    {
+      stm32_i2c_deinit(priv);
+    }
 
-  stm32_i2c_deinit(priv);
+  priv->passive_released = false;
 
 #ifdef CONFIG_STM32_I2C_DMA
   stm32_dmafree(priv->rxdma);
@@ -2736,6 +2756,86 @@ int stm32_i2cbus_uninitialize(struct i2c_master_s *dev)
 
   stm32_i2c_sem_destroy(priv);
   return OK;
+}
+
+/* These calls do not alter refs and never pulse the bus.  The board must
+ * exclude other users before calling them.  sem_excl also serializes with
+ * in-flight transfers.  Restrict the operation to the gauge's I2C1.
+ */
+int stm32_i2cbus_passive_release(struct i2c_master_s *dev)
+{
+#ifdef CONFIG_STM32_I2C1
+  struct stm32_i2c_priv_s *priv = (struct stm32_i2c_priv_s *)dev;
+  int ret;
+
+  if (priv != &stm32_i2c1_priv || priv->refs <= 0)
+    {
+      return -EINVAL;
+    }
+
+  ret = nxsem_wait_uninterruptible(&priv->sem_excl);
+  if (ret < 0)
+    {
+      return ret;
+    }
+
+  if (!priv->passive_released)
+    {
+      ret = stm32_i2c_deinit(priv);
+
+      if (ret == OK)
+        {
+          priv->passive_released = true;
+        }
+    }
+  else
+    {
+      ret = OK;
+    }
+
+  stm32_i2c_sem_post(priv);
+  return ret;
+#else
+  return -ENOTSUP;
+#endif
+}
+
+int stm32_i2cbus_passive_resume(struct i2c_master_s *dev)
+{
+#ifdef CONFIG_STM32_I2C1
+  struct stm32_i2c_priv_s *priv = (struct stm32_i2c_priv_s *)dev;
+  int ret;
+
+  if (priv != &stm32_i2c1_priv || priv->refs <= 0)
+    {
+      return -EINVAL;
+    }
+
+  ret = nxsem_wait_uninterruptible(&priv->sem_excl);
+  if (ret < 0)
+    {
+      return ret;
+    }
+
+  if (priv->passive_released)
+    {
+      ret = stm32_i2c_init(priv);
+
+      if (ret == OK)
+        {
+          priv->passive_released = false;
+        }
+    }
+  else
+    {
+      ret = OK;
+    }
+
+  stm32_i2c_sem_post(priv);
+  return ret;
+#else
+  return -ENOTSUP;
+#endif
 }
 
 #endif /* CONFIG_STM32_STM32F10XX || CONFIG_STM32_STM32F20XX || CONFIG_STM32_STM32F4XXX */
